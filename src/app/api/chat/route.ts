@@ -1,14 +1,10 @@
 // src/app/api/chat/route.ts
-import { generateObject } from "ai";
-import { chatModel } from "@/lib/gemini";
-import { buildTutorSystemPrompt } from "@/lib/prompts";
-import { tutorResponseSchema } from "@/lib/schemas";
 import { z } from "zod";
-import type { ChatSettings } from "@/types/chat";
+import { ChatService } from "@/features/chat/services/chat.service";
+import { generateTutorReply } from "@/features/chat/services/tutor.service";
+import type { ChatSettings } from "@/shared/types/chat";
 
-// ─────────────────────────────────────────────────────────────
-// Request validation
-// ─────────────────────────────────────────────────────────────
+// ─── Request validation ───
 const languageSchema = z.object({
   code: z.string(),
   name: z.string(),
@@ -30,94 +26,76 @@ const settingsSchema = z.object({
   ]),
 });
 
-const messageSchema = z.object({
-  role: z.enum(["user", "assistant"]),
-  content: z.string(),
-});
-
 const requestSchema = z.object({
   settings: settingsSchema,
-  messages: z.array(messageSchema).min(1),
+  messages: z
+    .array(z.object({ role: z.enum(["user", "assistant"]), content: z.string() }))
+    .min(1),
+  conversationId: z.uuid().optional(),
 });
 
-// ─────────────────────────────────────────────────────────────
-// POST /api/chat
-// ─────────────────────────────────────────────────────────────
+// ─── Handler ───
 export async function POST(req: Request) {
   try {
-    // 1. Parse and validate the incoming request
+    // Auth
+    const ctx = await ChatService.forCurrentUser();
+    if (!ctx) {
+      return Response.json(
+        { ok: false, error: "unauthorized", message: "Please sign in." },
+        { status: 401 }
+      );
+    }
+    const { service, user } = ctx;
+
+    // Validate
     const body = await req.json();
     const parsed = requestSchema.safeParse(body);
-
     if (!parsed.success) {
       return Response.json(
-        { error: "Invalid request", details: parsed.error.flatten() },
+        { ok: false, error: "bad_request", details: z.flattenError(parsed.error) },
         { status: 400 }
       );
     }
+    const { settings, messages, conversationId } = parsed.data;
 
-    const { settings, messages } = parsed.data;
+    // Generate reply
+    const reply = await generateTutorReply(
+      settings as ChatSettings,
+      messages
+    );
 
-    // 2. Build the tutor system prompt for this specific learner
-    const systemPrompt = buildTutorSystemPrompt(settings as ChatSettings);
+    // Persist (each save is independent; wrap in a try/catch if you want partial success)
+    const activeId =
+      conversationId ??
+      (await service.createConversation(user.id, settings as ChatSettings));
 
-    // 3. Ask Gemini for a structured response
-    const { object } = await generateObject({
-      model: chatModel,
-      system: systemPrompt,
-      schema: tutorResponseSchema,
-      messages: messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-      })),
-      // Keep responses grounded, not too creative
-      temperature: 0.7,
-    });
+    const lastUser = messages[messages.length - 1];
+    if (lastUser.role === "user") {
+      await service.saveUserMessage(activeId, user.id, lastUser.content);
+    }
+    await service.saveAssistantMessage(activeId, user.id, reply);
+    await service.saveVocabItems(
+      user.id,
+      activeId,
+      settings.targetLanguage.code,
+      reply
+    );
 
-    // 4. Return the validated tutor response
-    return Response.json({ ok: true, data: object });
+    return Response.json({ ok: true, data: reply, conversationId: activeId });
   } catch (error) {
     console.error("Chat API error:", error);
+    const msg = error instanceof Error ? error.message : "Unknown";
 
-    // Differentiate error types for the UI
-    const message =
-      error instanceof Error ? error.message : "Something went wrong";
-
-    // Rate limit from Gemini
-    if (message.includes("quota") || message.includes("429")) {
+    if (msg.includes("quota") || msg.includes("429")) {
       return Response.json(
-        {
-          ok: false,
-          error: "rate_limited",
-          message: "Hit Gemini's rate limit. Wait a moment and try again.",
-        },
+        { ok: false, error: "rate_limited", message: "Hit rate limit. Try again in a moment." },
         { status: 429 }
       );
     }
 
-    // Schema validation failure (model returned bad JSON)
-    if (message.includes("schema") || message.includes("validation")) {
-      return Response.json(
-        {
-          ok: false,
-          error: "invalid_response",
-          message: "Tutor gave a malformed response. Try rephrasing.",
-        },
-        { status: 502 }
-      );
-    }
-
     return Response.json(
-      { ok: false, error: "server_error", message },
+      { ok: false, error: "server_error", message: msg },
       { status: 500 }
     );
   }
-}
-
-// Optional: reject other methods cleanly
-export async function GET() {
-  return Response.json(
-    { error: "Method not allowed. Use POST." },
-    { status: 405 }
-  );
 }

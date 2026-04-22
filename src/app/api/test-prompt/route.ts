@@ -1,9 +1,9 @@
 // src/app/api/test-prompt/route.ts
 import { generateText } from "ai";
 import { chatModel } from "@/lib/gemini";
-import { buildTutorSystemPrompt } from "@/lib/prompts";
-import { tutorResponseSchema } from "@/lib/schemas";
-import { getLanguageByCode } from "@/lib/languages";
+import { buildTutorSystemPrompt } from "@/features/chat/services/prompts";
+import { tutorResponseSchema } from "@/features/chat/schemas";
+import { getLanguageByCode } from "@/shared/constants/languages";
 
 export async function GET() {
   const settings = {
